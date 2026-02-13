@@ -32,6 +32,9 @@ export default interface Settings {
   usePlaceholderIssuesForMissingIssues: boolean;
   useReplacementIssuesForCreationFails: boolean;
   useIssuesForAllMergeRequests: boolean;
+  createDummyBranchesForMergedMRs?: boolean;
+  forceAllMergeRequestsAsPullRequests?: boolean;
+  replayMergeRequestCommitsAsSynthetic?: boolean;
   filterByLabel?: string;
   trimOversizedLabelDescriptions: boolean;
   skipMergeRequestStates: string[];
@@ -44,9 +47,6 @@ export default interface Settings {
     [key: string]: string;
   };
   s3?: S3Settings;
-  commitMap: {
-    [key: string]: string;
-  };
 }
 
 export interface GithubSettings {

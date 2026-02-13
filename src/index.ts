@@ -612,6 +612,9 @@ async function transferMergeRequests() {
 
   // if a GitLab merge request does not exist in GitHub repo, create it -- along
   // with comments
+  const forcePullRequestCreation =
+    settings.forceAllMergeRequestsAsPullRequests === true;
+
   for (let mr of mergeRequests) {
     // Try to find a GitHub pull request that already exists for this GitLab
     // merge request
@@ -626,13 +629,23 @@ async function transferMergeRequests() {
         return regex.test(i.title.trim()) && i.body.includes(mr.web_url);
       }
     );
-    if (!githubRequest && !githubIssue) {
+    if (!githubRequest && (!githubIssue || forcePullRequestCreation)) {
       if (settings.skipMergeRequestStates.includes(mr.state)) {
         console.log(
           `Skipping MR ${mr.iid} in "${mr.state}" state: ${mr.title}`
         );
         continue;
       }
+
+      if (githubIssue && forcePullRequestCreation) {
+        console.log(
+          'Gitlab merge request exists as github issue, but force PR mode is enabled. Attempting pull request migration: ' +
+            mr.iid +
+            ' - ' +
+            mr.title
+        );
+      }
+
       console.log('Creating pull request: !' + mr.iid + ' - ' + mr.title);
       try {
         // process asynchronous code in sequence

@@ -1,5 +1,6 @@
 import { Gitlab } from '@gitbeaker/node';
 import {
+  CommitSchema,
   DiscussionNote,
   DiscussionSchema,
   IssueSchema,
@@ -13,6 +14,7 @@ import axios from 'axios';
 
 export type GitLabDiscussion = DiscussionSchema;
 export type GitLabDiscussionNote = DiscussionNote;
+export type GitLabCommit = CommitSchema;
 export type GitLabIssue = IssueSchema;
 export type GitLabNote = NoteSchema;
 export type GitLabUser = Omit<UserSchema, 'created_at'>;
@@ -204,6 +206,24 @@ export class GitlabHelper {
     } catch (err) {
       console.error(
         `Could not fetch notes for GitLab merge request #${pullRequestIid}.`
+      );
+      return [];
+    }
+  }
+
+  /**
+   * Gets all commits for a given merge request.
+   */
+  async getAllMergeRequestCommits(pullRequestIid: number): Promise<GitLabCommit[]> {
+    try {
+      return this.gitlabApi.MergeRequests.commits(
+        this.gitlabProjectId,
+        pullRequestIid,
+        {}
+      );
+    } catch (err) {
+      console.error(
+        `Could not fetch commits for GitLab merge request #${pullRequestIid}.`
       );
       return [];
     }
