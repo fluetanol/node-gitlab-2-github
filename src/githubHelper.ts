@@ -1,6 +1,7 @@
 import settings from '../settings';
 import { GithubSettings } from './settings';
 import * as utils from './utils';
+import * as fs from 'fs';
 import { Octokit as GitHubApi, RestEndpointMethodTypes } from '@octokit/rest';
 import { Endpoints } from '@octokit/types';
 import {
@@ -10,6 +11,7 @@ import {
   GitlabHelper,
   GitLabIssue,
   GitLabMergeRequest,
+  GitLabMergeRequestDiffRefs,
   GitLabNote,
   GitLabUser,
 } from './gitlabHelper';
@@ -23,6 +25,46 @@ type GitHubIssue = IssuesListForRepoResponseData[0];
 type GitHubPullRequest = PullsListResponseData[0];
 
 const gitHubLocation = 'https://github.com';
+const degradedMigrationLabel = 'degraded migration';
+const inaccurateMigrationLabel = 'inaccurate migration';
+const temporaryBranchPrefix = 'gitlab2github/mr';
+
+type DiffRefAvailability =
+  | 'both_present'
+  | 'head_only'
+  | 'base_only'
+  | 'both_missing';
+
+type PullRequestMigrationMode =
+  | 'standard'
+  | 'accurate'
+  | 'degraded'
+  | 'inaccurate';
+
+type PullRequestMigrationOutcome =
+  | 'pending'
+  | 'pull_request'
+  | 'issue'
+  | 'skipped'
+  | 'failed';
+
+interface PullRequestMigrationContext {
+  startedAt: string;
+  mode: PullRequestMigrationMode;
+  outcome: PullRequestMigrationOutcome;
+  availability: DiffRefAvailability;
+  baseSha: string | null;
+  headSha: string | null;
+  baseBranch: string;
+  headBranch: string;
+  labels: string[];
+  warnings: string[];
+  temporaryBranches: string[];
+  deletedTemporaryBranches: string[];
+  failedTemporaryBranches: string[];
+  pullRequestNumber?: number;
+  issueNumber?: number | null;
+}
 
 // Source for regex: https://stackoverflow.com/a/30281147
 const usernameRegex = new RegExp('\\B@([a-z0-9](?:-(?=[a-z0-9])|[a-z0-9]){0,38}(?<=[a-z0-9]))', 'gi')
@@ -80,6 +122,7 @@ export class GithubHelper {
   milestoneMap?: Map<number, SimpleMilestone>;
   users: Set<string>;
   members: Set<string>;
+  pullRequestMigrationContexts: Map<number, PullRequestMigrationContext>;
 
   constructor(
     githubApi: GitHubApi,
@@ -101,6 +144,7 @@ export class GithubHelper {
     this.delayInMs = 2000;
     this.useIssuesForAllMergeRequests = useIssuesForAllMergeRequests;
     this.users = new Set<string>();
+    this.pullRequestMigrationContexts = new Map<number, PullRequestMigrationContext>();
 
     this.members = new Set<string>();
 
@@ -973,6 +1017,334 @@ export class GithubHelper {
       'number' in value &&
       'state' in value
     );
+  }
+
+  /**
+   * Builds a stable in-memory key for migration context tracking.
+   */
+  private getMergeRequestContextKey(mergeRequest: GitLabMergeRequest): number {
+    if (mergeRequest.iid) return mergeRequest.iid;
+    if ((mergeRequest as { id?: number }).id) {
+      return (mergeRequest as { id: number }).id;
+    }
+    return -1;
+  }
+
+  /**
+   * Returns a mutable migration context for a merge request.
+   */
+  private getOrCreatePullRequestMigrationContext(
+    mergeRequest: GitLabMergeRequest
+  ): PullRequestMigrationContext {
+    const key = this.getMergeRequestContextKey(mergeRequest);
+    const existing = this.pullRequestMigrationContexts.get(key);
+    if (existing) return existing;
+
+    const context: PullRequestMigrationContext = {
+      startedAt: new Date().toISOString(),
+      mode: 'standard',
+      outcome: 'pending',
+      availability: 'both_missing',
+      baseSha: null,
+      headSha: null,
+      baseBranch: mergeRequest.target_branch,
+      headBranch: mergeRequest.source_branch,
+      labels: [],
+      warnings: [],
+      temporaryBranches: [],
+      deletedTemporaryBranches: [],
+      failedTemporaryBranches: [],
+    };
+    this.pullRequestMigrationContexts.set(key, context);
+    return context;
+  }
+
+  /**
+   * Clears migration context for a merge request.
+   */
+  private clearPullRequestMigrationContext(mergeRequest: GitLabMergeRequest): void {
+    const key = this.getMergeRequestContextKey(mergeRequest);
+    this.pullRequestMigrationContexts.delete(key);
+  }
+
+  /**
+   * Records migration outcome for log export and diagnostics.
+   */
+  private markPullRequestMigrationOutcome(
+    mergeRequest: GitLabMergeRequest,
+    outcome: PullRequestMigrationOutcome
+  ): void {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    context.outcome = outcome;
+  }
+
+  /**
+   * Adds a warning message to migration context.
+   */
+  private addMigrationWarning(
+    mergeRequest: GitLabMergeRequest,
+    warningMessage: string
+  ): void {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    if (!context.warnings.includes(warningMessage)) {
+      context.warnings.push(warningMessage);
+    }
+  }
+
+  /**
+   * Adds a migration label to context, preventing duplicates.
+   */
+  private addMigrationLabel(
+    mergeRequest: GitLabMergeRequest,
+    labelName: string
+  ): void {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    if (!context.labels.includes(labelName)) {
+      context.labels.push(labelName);
+    }
+  }
+
+  /**
+   * Registers a temporary branch for cleanup after migration.
+   */
+  private registerTemporaryBranch(
+    mergeRequest: GitLabMergeRequest,
+    branchName: string
+  ): void {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    if (!context.temporaryBranches.includes(branchName)) {
+      context.temporaryBranches.push(branchName);
+    }
+  }
+
+  /**
+   * Classifies availability of base/head SHA references.
+   */
+  private classifyDiffRefAvailability(
+    refs: GitLabMergeRequestDiffRefs
+  ): DiffRefAvailability {
+    if (refs.baseSha && refs.headSha) return 'both_present';
+    if (!refs.baseSha && refs.headSha) return 'head_only';
+    if (refs.baseSha && !refs.headSha) return 'base_only';
+    return 'both_missing';
+  }
+
+  /**
+   * Creates a deterministic temporary branch name for migration operations.
+   */
+  private buildTemporaryBranchName(
+    mergeRequest: GitLabMergeRequest,
+    branchKind: 'base' | 'head',
+    sha: string
+  ): string {
+    const iid = mergeRequest.iid || 'unknown';
+    const shortSha = (sha || 'unknown').replace(/[^a-zA-Z0-9]/g, '').substring(0, 12);
+    return `${temporaryBranchPrefix}-${iid}-${branchKind}-${shortSha}`;
+  }
+
+  /**
+   * Returns true for expected API statuses that can trigger fallback.
+   */
+  private isExpectedFallbackStatus(status?: number): boolean {
+    return status === 404 || status === 422;
+  }
+
+  /**
+   * Throws for API errors that should not be silently downgraded.
+   */
+  private throwIfUnexpectedApiError(err: any, context: string): void {
+    const status = err && typeof err.status === 'number' ? err.status : undefined;
+    if (this.isExpectedFallbackStatus(status)) return;
+
+    if (status === 401 || status === 403 || status === 429) {
+      console.error(
+        `[force-pr] ${context} failed with status ${status}. This is a hard stop (auth/permission/rate-limit).`
+      );
+      throw err;
+    }
+
+    if (status !== undefined) {
+      console.error(`[force-pr] ${context} failed with unexpected status ${status}.`);
+      throw err;
+    }
+
+    console.error(`[force-pr] ${context} failed with an unexpected error.`);
+    throw err;
+  }
+
+  /**
+   * Resolves a result log destination path for MR migration execution.
+   */
+  private getMergeRequestResultLogPath(): string {
+    const mergeRequestLogFile =
+      settings.mergeRequests && settings.mergeRequests.logFile
+        ? settings.mergeRequests.logFile
+        : './merge-requests.json';
+
+    const customResultLogFile =
+      settings.mergeRequests &&
+      'resultLogFile' in settings.mergeRequests &&
+      typeof (settings.mergeRequests as { resultLogFile?: string }).resultLogFile === 'string'
+        ? ((settings.mergeRequests as { resultLogFile?: string }).resultLogFile as string)
+        : '';
+
+    if (customResultLogFile && customResultLogFile.trim().length > 0) {
+      return customResultLogFile;
+    }
+
+    return `${mergeRequestLogFile}.results.ndjson`;
+  }
+
+  /**
+   * Appends one MR migration result entry to the result log file.
+   */
+  private appendMergeRequestResultLog(mergeRequest: GitLabMergeRequest): void {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    const logPath = this.getMergeRequestResultLogPath();
+    const payload = {
+      timestamp: new Date().toISOString(),
+      mergeRequestIid: mergeRequest.iid || null,
+      title: mergeRequest.title,
+      state: mergeRequest.state,
+      mode: context.mode,
+      outcome: context.outcome,
+      baseSha: context.baseSha,
+      headSha: context.headSha,
+      baseBranch: context.baseBranch,
+      headBranch: context.headBranch,
+      labels: context.labels,
+      warnings: context.warnings,
+      temporaryBranches: context.temporaryBranches,
+      deletedTemporaryBranches: context.deletedTemporaryBranches,
+      failedTemporaryBranches: context.failedTemporaryBranches,
+      pullRequestNumber: context.pullRequestNumber || null,
+      issueNumber: context.issueNumber || null,
+      startedAt: context.startedAt,
+      finishedAt: new Date().toISOString(),
+    };
+
+    try {
+      fs.appendFileSync(logPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8' });
+      console.log(`[force-pr] Logged MR !${mergeRequest.iid} migration result to ${logPath}`);
+    } catch (err) {
+      console.error(
+        `[force-pr] Could not write migration result log for MR !${mergeRequest.iid}.`
+      );
+      console.error(err);
+    }
+  }
+
+  /**
+   * Deletes a branch reference in GitHub if it exists.
+   */
+  private async deleteBranchIfExists(branch: string): Promise<boolean> {
+    try {
+      await utils.sleep(this.delayInMs);
+      await this.githubApi.git.deleteRef({
+        owner: this.githubOwner,
+        repo: this.githubRepo,
+        ref: `heads/${branch}`,
+      });
+      return true;
+    } catch (err) {
+      this.throwIfUnexpectedApiError(err, `delete temporary branch '${branch}'`);
+      return false;
+    }
+  }
+
+  /**
+   * Cleans up temporary branches created for force-PR migration.
+   */
+  private async cleanupTemporaryBranchesForMergeRequest(
+    mergeRequest: GitLabMergeRequest
+  ): Promise<void> {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    if (!context.temporaryBranches.length) return;
+
+    const uniqueTemporaryBranches = Array.from(new Set(context.temporaryBranches));
+    console.log(
+      `[force-pr] Cleaning up ${uniqueTemporaryBranches.length} temporary branches for MR !${mergeRequest.iid}.`
+    );
+
+    for (let branch of uniqueTemporaryBranches) {
+      const deleted = await this.deleteBranchIfExists(branch);
+      if (deleted) {
+        context.deletedTemporaryBranches.push(branch);
+        console.log(`[force-pr] Deleted temporary branch '${branch}'.`);
+      } else {
+        context.failedTemporaryBranches.push(branch);
+        console.warn(`[force-pr] Could not delete temporary branch '${branch}' (already missing).`);
+      }
+    }
+  }
+
+  /**
+   * Ensures a GitHub label exists for migration quality markers.
+   */
+  private async ensureRepositoryLabel(
+    name: string,
+    color: string,
+    description: string
+  ): Promise<void> {
+    try {
+      await utils.sleep(this.delayInMs);
+      await this.githubApi.issues.createLabel({
+        owner: this.githubOwner,
+        repo: this.githubRepo,
+        name,
+        color,
+        description,
+      });
+    } catch (err) {
+      if (err && err.status === 422) return;
+      this.throwIfUnexpectedApiError(err, `ensure label '${name}'`);
+    }
+  }
+
+  /**
+   * Ensures migration quality labels exist before assigning them.
+   */
+  private async ensureMigrationLabelsExist(mergeRequest: GitLabMergeRequest): Promise<void> {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    for (let label of context.labels) {
+      if (label === degradedMigrationLabel) {
+        await this.ensureRepositoryLabel(
+          degradedMigrationLabel,
+          'd93f0b',
+          'The MR was migrated using synthetic commits due to missing commit references.'
+        );
+      } else if (label === inaccurateMigrationLabel) {
+        await this.ensureRepositoryLabel(
+          inaccurateMigrationLabel,
+          'fbca04',
+          'The MR was migrated with a temporary target base and may not match the original diff.'
+        );
+      }
+    }
+  }
+
+  /**
+   * Loads merge request base/head SHA references for force-migration planning.
+   */
+  private async resolveMergeRequestDiffRefs(
+    mergeRequest: GitLabMergeRequest
+  ): Promise<GitLabMergeRequestDiffRefs> {
+    if (!mergeRequest.iid) {
+      return { baseSha: null, headSha: null };
+    }
+
+    const refs = await this.gitlabHelper.getMergeRequestDiffRefs(mergeRequest.iid);
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    context.baseSha = refs.baseSha;
+    context.headSha = refs.headSha;
+    context.availability = this.classifyDiffRefAvailability(refs);
+
+    console.log(
+      `[force-pr] MR !${mergeRequest.iid} diff refs => base: ${refs.baseSha || 'missing'}, head: ${
+        refs.headSha || 'missing'
+      }`
+    );
+    return refs;
   }
 
   // ----------------------------------------------------------------------------

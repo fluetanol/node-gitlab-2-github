@@ -42,6 +42,7 @@ export default interface Settings {
   mergeRequests: {
     logFile: string;
     log: boolean;
+    resultLogFile?: string;
   };
   commitMap?: {
     [key: string]: string;
