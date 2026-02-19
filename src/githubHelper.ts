@@ -984,26 +984,67 @@ export class GithubHelper {
   async createPullRequestAndComments(
     mergeRequest: GitLabMergeRequest
   ): Promise<void> {
-    let pullRequestData = await this.createPullRequest(mergeRequest);
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    let pullRequestData: any = null;
+    let cleanupError: any = null;
 
-    // createPullRequest() returns an issue number if a PR could not be created and
-    // an issue was created instead, and settings.useIssueImportAPI is true. In that
-    // case comments were already added and the state is already properly set
-    if (typeof pullRequestData === 'number' || !pullRequestData) return;
+    try {
+      pullRequestData = await this.createPullRequest(mergeRequest);
 
-    const pullRequest = pullRequestData.data;
+      // createPullRequest() returns an issue number if a PR could not be created and
+      // an issue was created instead, and settings.useIssueImportAPI is true. In that
+      // case comments were already added and the state is already properly set
+      if (typeof pullRequestData === 'number' || !pullRequestData) {
+        if (context.outcome === 'pending') {
+          this.markPullRequestMigrationOutcome(mergeRequest, 'issue');
+        }
+        return;
+      }
 
-    // dryRun returns a GitLab MR shape, which does not have GitHub issue/PR number.
-    if (!this.hasIssueNumberAndState(pullRequest)) return;
+      const pullRequest = pullRequestData.data;
 
-    // Add milestones, labels, and other attributes from the Issues API
-    await this.updatePullRequestData(pullRequest, mergeRequest);
+      // dryRun returns a GitLab MR shape, which does not have GitHub issue/PR number.
+      if (!this.hasIssueNumberAndState(pullRequest)) {
+        if (context.outcome === 'pending') {
+          this.markPullRequestMigrationOutcome(mergeRequest, 'skipped');
+        }
+        return;
+      }
 
-    // add any comments/nodes associated with this pull request
-    await this.createPullRequestComments(pullRequest, mergeRequest);
+      context.pullRequestNumber = pullRequest.number;
+      this.applyMigrationContextLabels(mergeRequest);
+      await this.ensureMigrationLabelsExist(mergeRequest);
 
-    // Make sure to close the GitHub pull request if it is closed or merged in GitLab
-    await this.updatePullRequestState(pullRequest, mergeRequest);
+      // Add milestones, labels, and other attributes from the Issues API
+      await this.updatePullRequestData(pullRequest, mergeRequest);
+
+      // add any comments/nodes associated with this pull request
+      await this.createPullRequestComments(pullRequest, mergeRequest);
+
+      // Make sure to close the GitHub pull request if it is closed or merged in GitLab
+      await this.updatePullRequestState(pullRequest, mergeRequest);
+      this.markPullRequestMigrationOutcome(mergeRequest, 'pull_request');
+    } catch (err) {
+      this.markPullRequestMigrationOutcome(mergeRequest, 'failed');
+      throw err;
+    } finally {
+      try {
+        await this.cleanupTemporaryBranchesForMergeRequest(mergeRequest);
+      } catch (err) {
+        cleanupError = err;
+        this.addMigrationWarning(
+          mergeRequest,
+          'Temporary branch cleanup failed; check console logs for details.'
+        );
+      }
+
+      this.appendMergeRequestResultLog(mergeRequest);
+      this.clearPullRequestMigrationContext(mergeRequest);
+
+      if (cleanupError) {
+        throw cleanupError;
+      }
+    }
   }
 
   // ----------------------------------------------------------------------------
@@ -2234,7 +2275,10 @@ export class GithubHelper {
       if (!mergeRequest.labels) mergeRequest.labels = [];
       mergeRequest.labels.push('gitlab merge request');
 
-      return this.githubApi.issues.create(props);
+      const issueResponse = await this.githubApi.issues.create(props);
+      context.issueNumber = issueResponse.data.number;
+      this.markPullRequestMigrationOutcome(mergeRequest, 'issue');
+      return issueResponse;
     }
   }
 
