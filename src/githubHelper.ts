@@ -4,6 +4,7 @@ import * as utils from './utils';
 import { Octokit as GitHubApi, RestEndpointMethodTypes } from '@octokit/rest';
 import { Endpoints } from '@octokit/types';
 import {
+  GitLabCommit,
   GitLabDiscussion,
   GitLabDiscussionNote,
   GitlabHelper,
@@ -946,18 +947,334 @@ export class GithubHelper {
     // case comments were already added and the state is already properly set
     if (typeof pullRequestData === 'number' || !pullRequestData) return;
 
-    let pullRequest = pullRequestData.data;
+    const pullRequest = pullRequestData.data;
 
-    // data is set to null if one of the branches does not exist and the pull request cannot be created
-    if (pullRequest) {
-      // Add milestones, labels, and other attributes from the Issues API
-      await this.updatePullRequestData(pullRequest, mergeRequest);
+    // dryRun returns a GitLab MR shape, which does not have GitHub issue/PR number.
+    if (!this.hasIssueNumberAndState(pullRequest)) return;
 
-      // add any comments/nodes associated with this pull request
-      await this.createPullRequestComments(pullRequest, mergeRequest);
+    // Add milestones, labels, and other attributes from the Issues API
+    await this.updatePullRequestData(pullRequest, mergeRequest);
 
-      // Make sure to close the GitHub pull request if it is closed or merged in GitLab
-      await this.updatePullRequestState(pullRequest, mergeRequest);
+    // add any comments/nodes associated with this pull request
+    await this.createPullRequestComments(pullRequest, mergeRequest);
+
+    // Make sure to close the GitHub pull request if it is closed or merged in GitLab
+    await this.updatePullRequestState(pullRequest, mergeRequest);
+  }
+
+  // ----------------------------------------------------------------------------
+
+  private hasIssueNumberAndState(
+    value: unknown
+  ): value is Pick<GitHubPullRequest, 'number' | 'state'> {
+    return (
+      !!value &&
+      typeof value === 'object' &&
+      'number' in value &&
+      'state' in value
+    );
+  }
+
+  // ----------------------------------------------------------------------------
+
+  private shouldForcePullRequestCreation(mergeRequest: GitLabMergeRequest) {
+    if (settings.forceAllMergeRequestsAsPullRequests) return true;
+    return (
+      settings.createDummyBranchesForMergedMRs === true &&
+      mergeRequest.state === 'merged'
+    );
+  }
+
+  private async getBranchSha(branch: string): Promise<string | null> {
+    try {
+      await utils.sleep(this.delayInMs);
+      const result = await this.githubApi.repos.getBranch({
+        owner: this.githubOwner,
+        repo: this.githubRepo,
+        branch: branch,
+      });
+      return result.data.commit.sha;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  private async getSeedBranchSha(candidateBranches: string[]): Promise<string | null> {
+    for (let candidateBranch of candidateBranches) {
+      if (!candidateBranch) continue;
+      const sha = await this.getBranchSha(candidateBranch);
+      if (sha) return sha;
+    }
+
+    try {
+      await utils.sleep(this.delayInMs);
+      const repo = await this.githubApi.repos.get({
+        owner: this.githubOwner,
+        repo: this.githubRepo,
+      });
+
+      if (repo.data.default_branch) {
+        const defaultBranchSha = await this.getBranchSha(repo.data.default_branch);
+        if (defaultBranchSha) return defaultBranchSha;
+      }
+    } catch (_err) {
+      // no-op
+    }
+
+    try {
+      await utils.sleep(this.delayInMs);
+      const branches = await this.githubApi.repos.listBranches({
+        owner: this.githubOwner,
+        repo: this.githubRepo,
+        per_page: 1,
+      });
+      if (branches.data.length > 0) {
+        return branches.data[0].commit.sha;
+      }
+    } catch (_err) {
+      // no-op
+    }
+
+    return null;
+  }
+
+  private async createBranchFromSha(branch: string, sha: string): Promise<boolean> {
+    try {
+      await utils.sleep(this.delayInMs);
+      await this.githubApi.git.createRef({
+        owner: this.githubOwner,
+        repo: this.githubRepo,
+        ref: `refs/heads/${branch}`,
+        sha: sha,
+      });
+      return true;
+    } catch (err) {
+      if (err.status === 422) {
+        const existingSha = await this.getBranchSha(branch);
+        return !!existingSha;
+      }
+
+      console.error(
+        `Could not create fallback branch '${branch}' from sha '${sha}':`
+      );
+      console.error(err);
+      return false;
+    }
+  }
+
+  private async ensureBranchExistsForPullRequest(
+    mergeRequest: GitLabMergeRequest,
+    branch: string,
+    branchType: 'source' | 'target',
+    forceCreate: boolean,
+    candidateBranches: string[]
+  ): Promise<boolean> {
+    const existingSha = await this.getBranchSha(branch);
+    if (existingSha) return true;
+
+    const gitlabBranches = await this.gitlabHelper.getAllBranches();
+    const existsInGitlab = gitlabBranches.find(b => b.name === branch);
+
+    if (!forceCreate) {
+      if (existsInGitlab) {
+        console.error(
+          `The '${branch}' branch exists on GitLab but has not been migrated to GitHub. Please migrate the branch before migrating pull request #${mergeRequest.iid}.`
+        );
+        return false;
+      }
+
+      if (branchType === 'target') {
+        console.error(
+          `Merge request ${mergeRequest.iid}: target branch '${branch}' does not exist => cannot migrate pull request, creating an issue instead.`
+        );
+      } else {
+        console.error(
+          `Pull request #${mergeRequest.iid}: source branch '${branch}' does not exist => cannot migrate pull request, creating an issue instead.`
+        );
+      }
+      return false;
+    }
+
+    if (existsInGitlab) {
+      console.warn(
+        `Branch '${branch}' exists in GitLab but not in GitHub. Creating fallback branch for MR !${mergeRequest.iid}.`
+      );
+    } else {
+      console.warn(
+        `Branch '${branch}' does not exist in GitLab or GitHub. Creating fallback branch for MR !${mergeRequest.iid}.`
+      );
+    }
+
+    const seedSha = await this.getSeedBranchSha(candidateBranches);
+    if (!seedSha) {
+      console.error(
+        `Could not create fallback branch '${branch}' for merge request !${mergeRequest.iid}: no seed branch found in GitHub repository.`
+      );
+      return false;
+    }
+
+    const created = await this.createBranchFromSha(branch, seedSha);
+    if (created) {
+      console.log(
+        `Created fallback branch '${branch}' from '${seedSha.substring(0, 7)}' for merge request !${mergeRequest.iid}.`
+      );
+    }
+    return created;
+  }
+
+  private getCommitTimestamp(commit: GitLabCommit): number {
+    const authoredAt = commit.authored_date
+      ? new Date(commit.authored_date).getTime()
+      : 0;
+    const committedAt = commit.committed_date
+      ? new Date(commit.committed_date).getTime()
+      : 0;
+    const createdAt = commit.created_at ? new Date(commit.created_at).getTime() : 0;
+
+    return authoredAt || committedAt || createdAt || 0;
+  }
+
+  private async createSyntheticCommitFromMergeRequestCommit(
+    mergeRequest: GitLabMergeRequest,
+    commit: GitLabCommit,
+    index: number,
+    totalCount: number
+  ): Promise<boolean> {
+    const shortSha = (commit.short_id || commit.id || 'unknown').replace(
+      /[^a-zA-Z0-9_-]/g,
+      ''
+    );
+    const sequence = (`0000${index + 1}`).slice(-4);
+    const syntheticFilePath = `.gitlab2github/mr-${mergeRequest.iid || 'unknown'}/${sequence}-${shortSha}.md`;
+
+    const commitTitle = (commit.title || commit.message || '').trim();
+    const commitMessage = commitTitle
+      ? commitTitle
+      : `[synthetic] Replay GitLab MR !${mergeRequest.iid} commit ${index + 1}/${totalCount}`;
+
+    const syntheticBody = [
+      '# Synthetic commit replay',
+      '',
+      'This commit mirrors metadata from a GitLab merge request commit.',
+      '',
+      `GitLab MR: !${mergeRequest.iid}`,
+      `Sequence: ${index + 1}/${totalCount}`,
+      `Original commit SHA: ${commit.id || 'unknown'}`,
+      `Original short SHA: ${commit.short_id || 'unknown'}`,
+      `Author: ${commit.author_name || 'unknown'} <${commit.author_email || 'unknown'}>`,
+      `Created at: ${commit.created_at || 'unknown'}`,
+      '',
+      'Original message:',
+      '',
+      commit.message || commit.title || '(empty)',
+    ].join('\n');
+
+    try {
+      await utils.sleep(this.delayInMs);
+      await this.githubApi.repos.createOrUpdateFileContents({
+        owner: this.githubOwner,
+        repo: this.githubRepo,
+        path: syntheticFilePath,
+        message: commitMessage,
+        content: Buffer.from(syntheticBody, 'utf8').toString('base64'),
+        branch: mergeRequest.source_branch,
+      });
+      return true;
+    } catch (err) {
+      console.error(
+        `Could not replay synthetic commit ${index + 1}/${totalCount} for merge request !${mergeRequest.iid}.`
+      );
+      console.error(err);
+      return false;
+    }
+  }
+
+  private async createSyntheticCommitHistoryForPullRequest(
+    mergeRequest: GitLabMergeRequest
+  ): Promise<boolean> {
+    if (!mergeRequest.iid) return false;
+
+    let commits = await this.gitlabHelper.getAllMergeRequestCommits(
+      mergeRequest.iid
+    );
+    if (!commits.length) {
+      console.error(
+        `No GitLab MR commits found for merge request !${mergeRequest.iid}.`
+      );
+      return false;
+    }
+
+    commits = commits.sort(
+      (a, b) => this.getCommitTimestamp(a) - this.getCommitTimestamp(b)
+    );
+
+    console.log(
+      `Replaying ${commits.length} commit metadata entries from GitLab MR !${mergeRequest.iid} into '${mergeRequest.source_branch}'.`
+    );
+
+    let createdCount = 0;
+    for (let i = 0; i < commits.length; i++) {
+      const created = await this.createSyntheticCommitFromMergeRequestCommit(
+        mergeRequest,
+        commits[i],
+        i,
+        commits.length
+      );
+
+      if (!created) {
+        if (createdCount > 0) {
+          console.warn(
+            `Partial replay for merge request !${mergeRequest.iid} (${createdCount}/${commits.length} commits).`
+          );
+          return true;
+        }
+        return false;
+      }
+      createdCount++;
+    }
+
+    return createdCount > 0;
+  }
+
+  private async createSyntheticCommitForPullRequest(
+    mergeRequest: GitLabMergeRequest
+  ): Promise<boolean> {
+    const syntheticFilePath =
+      `.gitlab2github/synthetic-mr-${mergeRequest.iid || 'unknown'}-` +
+      `${Date.now()}.md`;
+
+    const syntheticBody = [
+      '# Synthetic migration commit',
+      '',
+      'This commit was created automatically to preserve MR->PR migration.',
+      '',
+      `GitLab MR: !${mergeRequest.iid}`,
+      `Source: ${mergeRequest.source_branch}`,
+      `Target: ${mergeRequest.target_branch}`,
+      `Created at: ${new Date().toISOString()}`,
+    ].join('\n');
+
+    try {
+      await utils.sleep(this.delayInMs);
+      await this.githubApi.repos.createOrUpdateFileContents({
+        owner: this.githubOwner,
+        repo: this.githubRepo,
+        path: syntheticFilePath,
+        message: `[synthetic] Seed PR for GitLab MR !${mergeRequest.iid}`,
+        content: Buffer.from(syntheticBody, 'utf8').toString('base64'),
+        branch: mergeRequest.source_branch,
+      });
+
+      console.log(
+        `Created synthetic commit on '${mergeRequest.source_branch}' for merge request !${mergeRequest.iid}.`
+      );
+      return true;
+    } catch (err) {
+      console.error(
+        `Could not create synthetic commit for merge request !${mergeRequest.iid}.`
+      );
+      console.error(err);
+      return false;
     }
   }
 
