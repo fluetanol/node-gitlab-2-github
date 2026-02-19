@@ -20,6 +20,10 @@ export type GitLabNote = NoteSchema;
 export type GitLabUser = Omit<UserSchema, 'created_at'>;
 export type GitLabMilestone = MilestoneSchema;
 export type GitLabMergeRequest = MergeRequestSchema;
+export interface GitLabMergeRequestDiffRefs {
+  baseSha: string | null;
+  headSha: string | null;
+}
 
 export class GitlabHelper {
   // Wait for this issue to be resolved
@@ -51,6 +55,15 @@ export class GitlabHelper {
     this.archived = gitlabSettings.listArchivedProjects ?? true;
     this.sessionCookie = gitlabSettings.sessionCookie;
     this.allBranches = null;
+  }
+
+  /**
+   * Normalizes a SHA-like value from API payloads.
+   */
+  private normalizeSha(value: unknown): string | null {
+    if (!value || typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
   }
 
   /**
@@ -227,5 +240,72 @@ export class GitlabHelper {
       );
       return [];
     }
+  }
+
+  /**
+   * Gets best-effort diff references (base/head SHA) for a merge request.
+   * It first reads merge request details and then falls back to the versions API.
+   */
+  async getMergeRequestDiffRefs(
+    mergeRequestIid: number
+  ): Promise<GitLabMergeRequestDiffRefs> {
+    let baseSha: string | null = null;
+    let headSha: string | null = null;
+
+    try {
+      const mr = (await this.gitlabApi.MergeRequests.show(
+        this.gitlabProjectId,
+        mergeRequestIid
+      )) as any;
+      const diffRefs = mr && mr.diff_refs ? mr.diff_refs : {};
+
+      baseSha = this.normalizeSha(diffRefs.base_sha) || this.normalizeSha(mr.base_sha);
+      headSha =
+        this.normalizeSha(diffRefs.head_sha) ||
+        this.normalizeSha(mr.sha) ||
+        this.normalizeSha(mr.head_sha);
+    } catch (err) {
+      console.warn(
+        `Could not read merge request details for !${mergeRequestIid}; falling back to versions API.`
+      );
+      console.warn(err);
+    }
+
+    if (baseSha && headSha) {
+      return { baseSha, headSha };
+    }
+
+    try {
+      const response = await axios.get(
+        `${this.host}/api/v4/projects/${this.gitlabProjectId}/merge_requests/${mergeRequestIid}/versions`,
+        {
+          headers: {
+            'PRIVATE-TOKEN': this.gitlabToken,
+          },
+        }
+      );
+
+      const versions = Array.isArray(response.data) ? response.data : [];
+      const latestVersion = versions.length > 0 ? versions[versions.length - 1] : null;
+      const diffRefs = latestVersion && latestVersion.diff_refs ? latestVersion.diff_refs : {};
+
+      if (!baseSha) {
+        baseSha =
+          this.normalizeSha(diffRefs.base_sha) ||
+          this.normalizeSha(latestVersion && latestVersion.base_commit_sha);
+      }
+      if (!headSha) {
+        headSha =
+          this.normalizeSha(diffRefs.head_sha) ||
+          this.normalizeSha(latestVersion && latestVersion.head_commit_sha);
+      }
+    } catch (err) {
+      console.warn(
+        `Could not read merge request versions for !${mergeRequestIid}; base/head sha may be unavailable.`
+      );
+      console.warn(err);
+    }
+
+    return { baseSha, headSha };
   }
 }
