@@ -977,6 +977,20 @@ export class GithubHelper {
 
   // ----------------------------------------------------------------------------
 
+  /*
+      This part is responsible for ensuring that pull requests can be created even if the source or target branch does not exist in GitHub,
+      by creating fallback branches if necessary and allowed by settings. 
+      This is needed to be able to migrate merge requests that have already been merged in GitLab, 
+      as their source branch is often deleted after merging and their target branch might not exist in GitHub yet.
+  */
+
+  /**
+   * Check if a pull request should be created for the given merge request, 
+   * even if the source or target branch does not exist in GitHub.
+   * 
+   * @param mergeRequest 
+   * @returns 
+   */
   private shouldForcePullRequestCreation(mergeRequest: GitLabMergeRequest) {
     if (settings.forceAllMergeRequestsAsPullRequests) return true;
     return (
@@ -985,6 +999,13 @@ export class GithubHelper {
     );
   }
 
+  /**
+   * Try to get the sha of a branch in GitHub. 
+   * It returns null if the branch does not exist or an error occurs.
+   * 
+   * @param branch 
+   * @returns 
+   */
   private async getBranchSha(branch: string): Promise<string | null> {
     try {
       await utils.sleep(this.delayInMs);
@@ -999,6 +1020,12 @@ export class GithubHelper {
     }
   }
 
+  /**
+   * Try to find a seed branch sha for creating fallback branches for pull requests.
+   * 
+   * @param candidateBranches 
+   * @returns 
+   */
   private async getSeedBranchSha(candidateBranches: string[]): Promise<string | null> {
     for (let candidateBranch of candidateBranches) {
       if (!candidateBranch) continue;
@@ -1038,9 +1065,20 @@ export class GithubHelper {
     return null;
   }
 
+
+  /**
+   * Try to create a branch from the given sha. 
+   * If the branch already exists, it checks if it can be retrieved and returns true if so.
+   * 
+   * @param branch 
+   * @param sha 
+   * @returns 
+   */
   private async createBranchFromSha(branch: string, sha: string): Promise<boolean> {
     try {
       await utils.sleep(this.delayInMs);
+      
+      //make branch 
       await this.githubApi.git.createRef({
         owner: this.githubOwner,
         repo: this.githubRepo,
@@ -1062,6 +1100,17 @@ export class GithubHelper {
     }
   }
 
+  /**
+   *  Ensure that the source and target branches for a pull request exist in GitHub,
+   *  creating fallback branches if necessary and allowed by settings.
+   * 
+   * @param mergeRequest 
+   * @param branch 
+   * @param branchType 
+   * @param forceCreate 
+   * @param candidateBranches 
+   * @returns 
+   */
   private async ensureBranchExistsForPullRequest(
     mergeRequest: GitLabMergeRequest,
     branch: string,
@@ -1122,6 +1171,16 @@ export class GithubHelper {
     return created;
   }
 
+
+  /**
+   *  Try to create a pull request on GitHub for the given GitLab merge request.
+   *  If the source or target branch does not exist in GitHub, it tries to create fallback branches if allowed by settings.
+   *  If pull request creation fails due to missing branches and fallback creation is not allowed or fails, 
+   *  it creates an issue instead (if allowed by settings).
+   * 
+   * @param commit 
+   * @returns 
+   */
   private getCommitTimestamp(commit: GitLabCommit): number {
     const authoredAt = commit.authored_date
       ? new Date(commit.authored_date).getTime()
@@ -1134,6 +1193,16 @@ export class GithubHelper {
     return authoredAt || committedAt || createdAt || 0;
   }
 
+  /**
+   * Create a synthetic commit on GitHub for a given GitLab merge request commit, to preserve metadata 
+   * in the pull request history when the original source branch is not available and settings.
+   * 
+   * @param mergeRequest 
+   * @param commit 
+   * @param index 
+   * @param totalCount 
+   * @returns 
+   */
   private async createSyntheticCommitFromMergeRequestCommit(
     mergeRequest: GitLabMergeRequest,
     commit: GitLabCommit,
@@ -1189,6 +1258,14 @@ export class GithubHelper {
     }
   }
 
+  /**
+   *  Create synthetic commits on GitHub for all commits in a given GitLab merge request,
+   *  to preserve metadata in the pull request history when the original source branch is not available and settings.
+   *  createDummyBranchesForMergedMRs is true.
+   * 
+   * @param mergeRequest 
+   * @returns 
+   */
   private async createSyntheticCommitHistoryForPullRequest(
     mergeRequest: GitLabMergeRequest
   ): Promise<boolean> {
@@ -1236,6 +1313,14 @@ export class GithubHelper {
     return createdCount > 0;
   }
 
+  /**
+   *  Create a single synthetic commit on GitHub for a given GitLab merge request,
+   *  to serve as a seed for pull request creation when the original source branch is not available 
+   *  and commit history replay is not enabled or fails.
+   * 
+   * @param mergeRequest 
+   * @returns 
+   */
   private async createSyntheticCommitForPullRequest(
     mergeRequest: GitLabMergeRequest
   ): Promise<boolean> {
@@ -1291,6 +1376,8 @@ export class GithubHelper {
     const forceCreate = this.shouldForcePullRequestCreation(mergeRequest);
     let canCreate = forceCreate || !this.useIssuesForAllMergeRequests;
 
+    // check if source and target branch exist, if not try to create them if allowed by settings
+    // check target branch
     if (canCreate) {
       canCreate = await this.ensureBranchExistsForPullRequest(
         mergeRequest,
@@ -1301,6 +1388,7 @@ export class GithubHelper {
       );
     }
 
+    // check source branch
     if (canCreate) {
       canCreate = await this.ensureBranchExistsForPullRequest(
         mergeRequest,
