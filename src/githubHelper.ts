@@ -1288,56 +1288,27 @@ export class GithubHelper {
    * @returns {Promise<Promise<{data: null}>|Promise<Github.Response<Github.PullsCreateResponse>>|Promise<{data: *}>>}
    */
   async createPullRequest(mergeRequest: GitLabMergeRequest) {
-    let canCreate = !this.useIssuesForAllMergeRequests;
+    const forceCreate = this.shouldForcePullRequestCreation(mergeRequest);
+    let canCreate = forceCreate || !this.useIssuesForAllMergeRequests;
 
     if (canCreate) {
-      // Check to see if the target branch exists in GitHub - if it does not exist, we cannot create a pull request
-      try {
-        await this.githubApi.repos.getBranch({
-          owner: this.githubOwner,
-          repo: this.githubRepo,
-          branch: mergeRequest.target_branch,
-        });
-      } catch (err) {
-        let gitlabBranches = await this.gitlabHelper.getAllBranches();
-        if (gitlabBranches.find(m => m.name === mergeRequest.target_branch)) {
-          // Need to move that branch over to GitHub!
-          console.error(
-            `The '${mergeRequest.target_branch}' branch exists on GitLab but has not been migrated to GitHub. Please migrate the branch before migrating pull request #${mergeRequest.iid}.`
-          );
-          return Promise.resolve({ data: null });
-        } else {
-          console.error(
-            `Merge request ${mergeRequest.iid} (target branch '${mergeRequest.target_branch}' does not exist => cannot migrate pull request, creating an issue instead.`
-          );
-          canCreate = false;
-        }
-      }
+      canCreate = await this.ensureBranchExistsForPullRequest(
+        mergeRequest,
+        mergeRequest.target_branch,
+        'target',
+        forceCreate,
+        [mergeRequest.source_branch]
+      );
     }
 
     if (canCreate) {
-      // Check to see if the source branch exists in GitHub - if it does not exist, we cannot create a pull request
-      try {
-        await this.githubApi.repos.getBranch({
-          owner: this.githubOwner,
-          repo: this.githubRepo,
-          branch: mergeRequest.source_branch,
-        });
-      } catch (err) {
-        let gitlabBranches = await this.gitlabHelper.getAllBranches();
-        if (gitlabBranches.find(m => m.name === mergeRequest.source_branch)) {
-          // Need to move that branch over to GitHub!
-          console.error(
-            `The '${mergeRequest.source_branch}' branch exists on GitLab but has not been migrated to GitHub. Please migrate the branch before migrating pull request #${mergeRequest.iid}.`
-          );
-          return Promise.resolve({ data: null });
-        } else {
-          console.error(
-            `Pull request #${mergeRequest.iid} (source branch '${mergeRequest.source_branch}' does not exist => cannot migrate pull request, creating an issue instead.`
-          );
-          canCreate = false;
-        }
-      }
+      canCreate = await this.ensureBranchExistsForPullRequest(
+        mergeRequest,
+        mergeRequest.source_branch,
+        'source',
+        forceCreate,
+        [mergeRequest.target_branch]
+      );
     }
 
     if (settings.dryRun) return Promise.resolve({ data: mergeRequest });
@@ -1368,7 +1339,41 @@ export class GithubHelper {
         const response = await this.githubApi.pulls.create(props);
         return Promise.resolve(response);
       } catch (err) {
-        if (err.status === 422) {
+        if (err.status === 422 && forceCreate) {
+          let syntheticCommitCreated = false;
+
+          if (settings.replayMergeRequestCommitsAsSynthetic) {
+            console.error(
+              `Pull request #${mergeRequest.iid} - initial create failed with 422, trying merge-request commit replay fallback.`
+            );
+            syntheticCommitCreated = await this.createSyntheticCommitHistoryForPullRequest(
+              mergeRequest
+            );
+          }
+
+          if (!syntheticCommitCreated) {
+            console.error(
+              `Pull request #${mergeRequest.iid} - commit replay fallback unavailable, trying single synthetic commit fallback.`
+            );
+            syntheticCommitCreated = await this.createSyntheticCommitForPullRequest(
+              mergeRequest
+            );
+          }
+
+          if (syntheticCommitCreated) {
+            await utils.sleep(this.delayInMs);
+            try {
+              const retryResponse = await this.githubApi.pulls.create(props);
+              return Promise.resolve(retryResponse);
+            } catch (retryErr) {
+              if (retryErr.status !== 422) throw retryErr;
+            }
+          }
+
+          console.error(
+            `Pull request #${mergeRequest.iid} - could not create PR even after synthetic fallback => creating an issue instead.`
+          );
+        } else if (err.status === 422) {
           console.error(
             `Pull request #${mergeRequest.iid} - attempt to create has failed, assume '${mergeRequest.source_branch}' has already been merged => cannot migrate pull request, creating an issue instead.`
           );
