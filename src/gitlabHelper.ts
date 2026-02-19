@@ -67,6 +67,23 @@ export class GitlabHelper {
   }
 
   /**
+   * Throws for critical API statuses that should stop migration immediately.
+   */
+  private throwIfCriticalStatus(err: any, context: string): void {
+    const status =
+      (err && err.status) ||
+      (err && err.response && err.response.status) ||
+      (err && err.cause && err.cause.response && err.cause.response.status);
+
+    if (status === 401 || status === 403 || status === 429) {
+      console.error(
+        `[force-pr] ${context} failed with status ${status}. This is a hard stop (auth/permission/rate-limit).`
+      );
+      throw err;
+    }
+  }
+
+  /**
    * List all projects that the GitLab user is associated with.
    */
   async listProjects() {
@@ -235,6 +252,7 @@ export class GitlabHelper {
         {}
       );
     } catch (err) {
+      this.throwIfCriticalStatus(err, `fetch commits for GitLab MR !${pullRequestIid}`);
       console.error(
         `Could not fetch commits for GitLab merge request #${pullRequestIid}.`
       );
@@ -265,6 +283,7 @@ export class GitlabHelper {
         this.normalizeSha(mr.sha) ||
         this.normalizeSha(mr.head_sha);
     } catch (err) {
+      this.throwIfCriticalStatus(err, `read merge request details for !${mergeRequestIid}`);
       console.warn(
         `Could not read merge request details for !${mergeRequestIid}; falling back to versions API.`
       );
@@ -300,6 +319,7 @@ export class GitlabHelper {
           this.normalizeSha(latestVersion && latestVersion.head_commit_sha);
       }
     } catch (err) {
+      this.throwIfCriticalStatus(err, `read merge request versions for !${mergeRequestIid}`);
       console.warn(
         `Could not read merge request versions for !${mergeRequestIid}; base/head sha may be unavailable.`
       );

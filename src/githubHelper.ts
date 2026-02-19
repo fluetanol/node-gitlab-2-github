@@ -1015,7 +1015,9 @@ export class GithubHelper {
       !!value &&
       typeof value === 'object' &&
       'number' in value &&
-      'state' in value
+      'state' in value &&
+      'base' in value &&
+      'head' in value
     );
   }
 
@@ -1347,6 +1349,289 @@ export class GithubHelper {
     return refs;
   }
 
+  /**
+   * Creates and registers a temporary branch for force-PR migration.
+   */
+  private async createTemporaryBranchFromSha(
+    mergeRequest: GitLabMergeRequest,
+    branchKind: 'base' | 'head',
+    sha: string
+  ): Promise<string | null> {
+    const branchName = this.buildTemporaryBranchName(mergeRequest, branchKind, sha);
+    const created = await this.createBranchFromSha(branchName, sha);
+    if (!created) {
+      console.warn(
+        `[force-pr] Could not create temporary ${branchKind} branch '${branchName}' from sha '${sha}'.`
+      );
+      return null;
+    }
+
+    this.registerTemporaryBranch(mergeRequest, branchName);
+    console.log(
+      `[force-pr] Created temporary ${branchKind} branch '${branchName}' from sha '${sha.substring(
+        0,
+        7
+      )}'.`
+    );
+    return branchName;
+  }
+
+  /**
+   * Replays synthetic commits on the specified branch as a degraded fallback strategy.
+   */
+  private async applySyntheticCommitFallback(
+    mergeRequest: GitLabMergeRequest,
+    branchName: string
+  ): Promise<boolean> {
+    let syntheticCommitCreated = false;
+    let warningMessage: string | undefined;
+
+    if (settings.replayMergeRequestCommitsAsSynthetic) {
+      const replayResult = await this.createSyntheticCommitHistoryForPullRequest(
+        mergeRequest,
+        branchName
+      );
+      syntheticCommitCreated = replayResult.created;
+      warningMessage = replayResult.warningMessage;
+    }
+
+    if (!syntheticCommitCreated) {
+      syntheticCommitCreated = await this.createSyntheticCommitForPullRequest(
+        mergeRequest,
+        branchName,
+        warningMessage
+      );
+    }
+
+    if (warningMessage) {
+      this.addMigrationWarning(mergeRequest, warningMessage);
+    }
+
+    if (syntheticCommitCreated) {
+      const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+      context.mode = 'degraded';
+      this.addMigrationLabel(mergeRequest, degradedMigrationLabel);
+    }
+
+    return syntheticCommitCreated;
+  }
+
+  /**
+   * Prepares temporary base/head branches from exact diff refs for accurate migration.
+   */
+  private async prepareAccurateBranchesFromDiffRefs(
+    mergeRequest: GitLabMergeRequest,
+    refs: GitLabMergeRequestDiffRefs
+  ): Promise<boolean> {
+    if (!refs.baseSha || !refs.headSha) return false;
+
+    const temporaryBaseBranch = await this.createTemporaryBranchFromSha(
+      mergeRequest,
+      'base',
+      refs.baseSha
+    );
+    if (!temporaryBaseBranch) return false;
+
+    const temporaryHeadBranch = await this.createTemporaryBranchFromSha(
+      mergeRequest,
+      'head',
+      refs.headSha
+    );
+    if (!temporaryHeadBranch) return false;
+
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    context.mode = 'accurate';
+    context.baseBranch = temporaryBaseBranch;
+    context.headBranch = temporaryHeadBranch;
+    return true;
+  }
+
+  /**
+   * Prepares degraded synthetic migration branches when exact refs are unavailable.
+   */
+  private async prepareDegradedSyntheticBranches(
+    mergeRequest: GitLabMergeRequest
+  ): Promise<boolean> {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+
+    let baseBranch = mergeRequest.target_branch;
+    let baseSha = await this.getBranchSha(baseBranch);
+    if (!baseSha) {
+      const seedSha = await this.getSeedBranchSha([
+        mergeRequest.source_branch,
+        mergeRequest.target_branch,
+      ]);
+      if (!seedSha) {
+        this.addMigrationWarning(
+          mergeRequest,
+          'Could not resolve a seed SHA for degraded synthetic migration.'
+        );
+        return false;
+      }
+
+      const temporaryBaseBranch = await this.createTemporaryBranchFromSha(
+        mergeRequest,
+        'base',
+        seedSha
+      );
+      if (!temporaryBaseBranch) return false;
+      baseBranch = temporaryBaseBranch;
+      baseSha = seedSha;
+    }
+
+    const sourceSha = await this.getBranchSha(mergeRequest.source_branch);
+    const headSeedSha = sourceSha || baseSha;
+    if (!headSeedSha) {
+      this.addMigrationWarning(
+        mergeRequest,
+        'Could not resolve a head seed SHA for degraded synthetic migration.'
+      );
+      return false;
+    }
+
+    const temporaryHeadBranch = await this.createTemporaryBranchFromSha(
+      mergeRequest,
+      'head',
+      headSeedSha
+    );
+    if (!temporaryHeadBranch) return false;
+
+    const syntheticCreated = await this.applySyntheticCommitFallback(
+      mergeRequest,
+      temporaryHeadBranch
+    );
+    if (!syntheticCreated) return false;
+
+    context.baseBranch = baseBranch;
+    context.headBranch = temporaryHeadBranch;
+    return true;
+  }
+
+  /**
+   * Prepares an inaccurate migration when only base SHA is available.
+   */
+  private async prepareInaccurateBaseOnlyBranches(
+    mergeRequest: GitLabMergeRequest,
+    refs: GitLabMergeRequestDiffRefs
+  ): Promise<boolean> {
+    if (!refs.baseSha) return false;
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+
+    const temporaryBaseBranch = await this.createTemporaryBranchFromSha(
+      mergeRequest,
+      'base',
+      refs.baseSha
+    );
+    if (!temporaryBaseBranch) return false;
+
+    const sourceSha = await this.getBranchSha(mergeRequest.source_branch);
+    let headBranch = mergeRequest.source_branch;
+    if (!sourceSha) {
+      const seedSha = await this.getSeedBranchSha([
+        mergeRequest.target_branch,
+        mergeRequest.source_branch,
+      ]);
+      if (!seedSha) {
+        this.addMigrationWarning(
+          mergeRequest,
+          'Could not resolve source branch seed SHA for base-only inaccurate migration.'
+        );
+        return false;
+      }
+
+      const temporaryHeadBranch = await this.createTemporaryBranchFromSha(
+        mergeRequest,
+        'head',
+        seedSha
+      );
+      if (!temporaryHeadBranch) return false;
+      headBranch = temporaryHeadBranch;
+      this.addMigrationWarning(
+        mergeRequest,
+        `Source branch '${mergeRequest.source_branch}' was missing; a temporary head branch was used.`
+      );
+    } else {
+      const temporaryHeadBranch = await this.createTemporaryBranchFromSha(
+        mergeRequest,
+        'head',
+        sourceSha
+      );
+      if (!temporaryHeadBranch) return false;
+      headBranch = temporaryHeadBranch;
+    }
+
+    context.mode = 'inaccurate';
+    context.baseBranch = temporaryBaseBranch;
+    context.headBranch = headBranch;
+    this.addMigrationLabel(mergeRequest, inaccurateMigrationLabel);
+    return true;
+  }
+
+  /**
+   * Plans force-PR branch strategy from base/head diff ref availability.
+   */
+  private async prepareForcePullRequestBranches(
+    mergeRequest: GitLabMergeRequest
+  ): Promise<boolean> {
+    const refs = await this.resolveMergeRequestDiffRefs(mergeRequest);
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+
+    if (context.availability === 'both_present') {
+      console.log(
+        `[force-pr] MR !${mergeRequest.iid}: both base/head SHA available. Preparing accurate migration branches.`
+      );
+      const prepared = await this.prepareAccurateBranchesFromDiffRefs(mergeRequest, refs);
+      if (prepared) return true;
+
+      this.addMigrationWarning(
+        mergeRequest,
+        'Exact diff-ref branch reconstruction failed; falling back to degraded synthetic migration.'
+      );
+      return this.prepareDegradedSyntheticBranches(mergeRequest);
+    }
+
+    if (context.availability === 'base_only') {
+      console.warn(
+        `[force-pr] MR !${mergeRequest.iid}: head SHA missing, base SHA available. Preparing inaccurate migration.`
+      );
+      const prepared = await this.prepareInaccurateBaseOnlyBranches(mergeRequest, refs);
+      if (prepared) return true;
+
+      this.addMigrationWarning(
+        mergeRequest,
+        'Base-only migration setup failed; falling back to degraded synthetic migration.'
+      );
+      return this.prepareDegradedSyntheticBranches(mergeRequest);
+    }
+
+    if (context.availability === 'head_only') {
+      this.addMigrationWarning(
+        mergeRequest,
+        'Base SHA is missing; using degraded synthetic migration.'
+      );
+    } else {
+      this.addMigrationWarning(
+        mergeRequest,
+        'Both base/head SHA are missing; using degraded synthetic migration.'
+      );
+    }
+    return this.prepareDegradedSyntheticBranches(mergeRequest);
+  }
+
+  /**
+   * Adds any migration-quality labels from context to the merge request label list.
+   */
+  private applyMigrationContextLabels(mergeRequest: GitLabMergeRequest): void {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
+    if (!mergeRequest.labels) mergeRequest.labels = [];
+
+    for (let label of context.labels) {
+      if (!mergeRequest.labels.includes(label)) {
+        mergeRequest.labels.push(label);
+      }
+    }
+  }
+
   // ----------------------------------------------------------------------------
 
   /*
@@ -1387,7 +1672,9 @@ export class GithubHelper {
         branch: branch,
       });
       return result.data.commit.sha;
-    } catch (_err) {
+    } catch (err) {
+      if (err && err.status === 404) return null;
+      this.throwIfUnexpectedApiError(err, `lookup branch '${branch}'`);
       return null;
     }
   }
@@ -1416,8 +1703,8 @@ export class GithubHelper {
         const defaultBranchSha = await this.getBranchSha(repo.data.default_branch);
         if (defaultBranchSha) return defaultBranchSha;
       }
-    } catch (_err) {
-      // no-op
+    } catch (err) {
+      this.throwIfUnexpectedApiError(err, 'read repository default branch');
     }
 
     try {
@@ -1430,8 +1717,8 @@ export class GithubHelper {
       if (branches.data.length > 0) {
         return branches.data[0].commit.sha;
       }
-    } catch (_err) {
-      // no-op
+    } catch (err) {
+      this.throwIfUnexpectedApiError(err, 'list repository branches');
     }
 
     return null;
@@ -1463,11 +1750,14 @@ export class GithubHelper {
         const existingSha = await this.getBranchSha(branch);
         return !!existingSha;
       }
+      if (err.status === 404) {
+        return false;
+      }
 
       console.error(
         `Could not create fallback branch '${branch}' from sha '${sha}':`
       );
-      console.error(err);
+      this.throwIfUnexpectedApiError(err, `create branch '${branch}' from sha '${sha}'`);
       return false;
     }
   }
@@ -1579,7 +1869,8 @@ export class GithubHelper {
     mergeRequest: GitLabMergeRequest,
     commit: GitLabCommit,
     index: number,
-    totalCount: number
+    totalCount: number,
+    branchName: string
   ): Promise<boolean> {
     const shortSha = (commit.short_id || commit.id || 'unknown').replace(
       /[^a-zA-Z0-9_-]/g,
@@ -1618,14 +1909,17 @@ export class GithubHelper {
         path: syntheticFilePath,
         message: commitMessage,
         content: Buffer.from(syntheticBody, 'utf8').toString('base64'),
-        branch: mergeRequest.source_branch,
+        branch: branchName,
       });
       return true;
     } catch (err) {
       console.error(
         `Could not replay synthetic commit ${index + 1}/${totalCount} for merge request !${mergeRequest.iid}.`
       );
-      console.error(err);
+      this.throwIfUnexpectedApiError(
+        err,
+        `create synthetic replay commit ${index + 1}/${totalCount} for MR !${mergeRequest.iid}`
+      );
       return false;
     }
   }
@@ -1639,18 +1933,28 @@ export class GithubHelper {
    * @returns 
    */
   private async createSyntheticCommitHistoryForPullRequest(
-    mergeRequest: GitLabMergeRequest
-  ): Promise<boolean> {
-    if (!mergeRequest.iid) return false;
+    mergeRequest: GitLabMergeRequest,
+    branchName: string
+  ): Promise<{ created: boolean; warningMessage?: string }> {
+    if (!mergeRequest.iid) {
+      return {
+        created: false,
+        warningMessage:
+          'Could not replay GitLab MR commits because the merge request IID is missing.',
+      };
+    }
 
     let commits = await this.gitlabHelper.getAllMergeRequestCommits(
       mergeRequest.iid
     );
     if (!commits.length) {
+      const warningMessage =
+        `Could not load commit history for GitLab MR !${mergeRequest.iid}. ` +
+        `Proceeding with a single synthetic fallback commit.`;
       console.error(
         `No GitLab MR commits found for merge request !${mergeRequest.iid}.`
       );
-      return false;
+      return { created: false, warningMessage };
     }
 
     commits = commits.sort(
@@ -1658,7 +1962,7 @@ export class GithubHelper {
     );
 
     console.log(
-      `Replaying ${commits.length} commit metadata entries from GitLab MR !${mergeRequest.iid} into '${mergeRequest.source_branch}'.`
+      `Replaying ${commits.length} commit metadata entries from GitLab MR !${mergeRequest.iid} into '${branchName}'.`
     );
 
     let createdCount = 0;
@@ -1667,7 +1971,8 @@ export class GithubHelper {
         mergeRequest,
         commits[i],
         i,
-        commits.length
+        commits.length,
+        branchName
       );
 
       if (!created) {
@@ -1675,14 +1980,19 @@ export class GithubHelper {
           console.warn(
             `Partial replay for merge request !${mergeRequest.iid} (${createdCount}/${commits.length} commits).`
           );
-          return true;
+          return { created: true };
         }
-        return false;
+        return {
+          created: false,
+          warningMessage:
+            `Could not replay commits for GitLab MR !${mergeRequest.iid}. ` +
+            `Proceeding with a single synthetic fallback commit.`,
+        };
       }
       createdCount++;
     }
 
-    return createdCount > 0;
+    return { created: createdCount > 0 };
   }
 
   /**
@@ -1694,7 +2004,9 @@ export class GithubHelper {
    * @returns 
    */
   private async createSyntheticCommitForPullRequest(
-    mergeRequest: GitLabMergeRequest
+    mergeRequest: GitLabMergeRequest,
+    branchName: string,
+    warningMessage?: string
   ): Promise<boolean> {
     const syntheticFilePath =
       `.gitlab2github/synthetic-mr-${mergeRequest.iid || 'unknown'}-` +
@@ -1706,9 +2018,10 @@ export class GithubHelper {
       'This commit was created automatically to preserve MR->PR migration.',
       '',
       `GitLab MR: !${mergeRequest.iid}`,
-      `Source: ${mergeRequest.source_branch}`,
+      `Source: ${branchName}`,
       `Target: ${mergeRequest.target_branch}`,
       `Created at: ${new Date().toISOString()}`,
+      warningMessage ? `Warning: ${warningMessage}` : '',
     ].join('\n');
 
     try {
@@ -1719,18 +2032,21 @@ export class GithubHelper {
         path: syntheticFilePath,
         message: `[synthetic] Seed PR for GitLab MR !${mergeRequest.iid}`,
         content: Buffer.from(syntheticBody, 'utf8').toString('base64'),
-        branch: mergeRequest.source_branch,
+        branch: branchName,
       });
 
       console.log(
-        `Created synthetic commit on '${mergeRequest.source_branch}' for merge request !${mergeRequest.iid}.`
+        `Created synthetic commit on '${branchName}' for merge request !${mergeRequest.iid}.`
       );
       return true;
     } catch (err) {
       console.error(
         `Could not create synthetic commit for merge request !${mergeRequest.iid}.`
       );
-      console.error(err);
+      this.throwIfUnexpectedApiError(
+        err,
+        `create synthetic seed commit for MR !${mergeRequest.iid}`
+      );
       return false;
     }
   }
@@ -1745,12 +2061,15 @@ export class GithubHelper {
    * @returns {Promise<Promise<{data: null}>|Promise<Github.Response<Github.PullsCreateResponse>>|Promise<{data: *}>>}
    */
   async createPullRequest(mergeRequest: GitLabMergeRequest) {
+    const context = this.getOrCreatePullRequestMigrationContext(mergeRequest);
     const forceCreate = this.shouldForcePullRequestCreation(mergeRequest);
     let canCreate = forceCreate || !this.useIssuesForAllMergeRequests;
+    context.baseBranch = mergeRequest.target_branch;
+    context.headBranch = mergeRequest.source_branch;
 
-    // check if source and target branch exist, if not try to create them if allowed by settings
-    // check target branch
-    if (canCreate) {
+    if (canCreate && forceCreate) {
+      canCreate = await this.prepareForcePullRequestBranches(mergeRequest);
+    } else if (canCreate) {
       canCreate = await this.ensureBranchExistsForPullRequest(
         mergeRequest,
         mergeRequest.target_branch,
@@ -1758,20 +2077,22 @@ export class GithubHelper {
         forceCreate,
         [mergeRequest.source_branch]
       );
+
+      if (canCreate) {
+        canCreate = await this.ensureBranchExistsForPullRequest(
+          mergeRequest,
+          mergeRequest.source_branch,
+          'source',
+          forceCreate,
+          [mergeRequest.target_branch]
+        );
+      }
     }
 
-    // check source branch
-    if (canCreate) {
-      canCreate = await this.ensureBranchExistsForPullRequest(
-        mergeRequest,
-        mergeRequest.source_branch,
-        'source',
-        forceCreate,
-        [mergeRequest.target_branch]
-      );
+    if (settings.dryRun) {
+      this.markPullRequestMigrationOutcome(mergeRequest, 'skipped');
+      return Promise.resolve({ data: mergeRequest });
     }
-
-    if (settings.dryRun) return Promise.resolve({ data: mergeRequest });
 
     if (canCreate) {
       let bodyConverted = await this.convertIssuesAndComments(
@@ -1781,6 +2102,12 @@ export class GithubHelper {
         true,
         true,
       );
+      if (context.warnings.length > 0) {
+        const warningBlock =
+          '\n\n---\n**Migration warnings**\n' +
+          context.warnings.map(w => `- ${w}`).join('\n');
+        bodyConverted += warningBlock;
+      }
 
       // GitHub API Documentation to create a pull request: https://developer.github.com/v3/pulls/#create-a-pull-request
       let props = {
@@ -1788,8 +2115,8 @@ export class GithubHelper {
         repo: this.githubRepo,
         title: mergeRequest.title.trim(),
         body: bodyConverted,
-        head: mergeRequest.source_branch,
-        base: mergeRequest.target_branch,
+        head: context.headBranch,
+        base: context.baseBranch,
       };
 
       await utils.sleep(this.delayInMs);
@@ -1797,36 +2124,34 @@ export class GithubHelper {
       try {
         // try to create the GitHub pull request from the GitLab issue
         const response = await this.githubApi.pulls.create(props);
+        context.pullRequestNumber = response.data.number;
+        this.markPullRequestMigrationOutcome(mergeRequest, 'pull_request');
         return Promise.resolve(response);
       } catch (err) {
         if (err.status === 422 && forceCreate) {
-          let syntheticCommitCreated = false;
-
-          if (settings.replayMergeRequestCommitsAsSynthetic) {
-            console.error(
-              `Pull request #${mergeRequest.iid} - initial create failed with 422, trying merge-request commit replay fallback.`
-            );
-            syntheticCommitCreated = await this.createSyntheticCommitHistoryForPullRequest(
-              mergeRequest
-            );
-          }
-
-          if (!syntheticCommitCreated) {
-            console.error(
-              `Pull request #${mergeRequest.iid} - commit replay fallback unavailable, trying single synthetic commit fallback.`
-            );
-            syntheticCommitCreated = await this.createSyntheticCommitForPullRequest(
-              mergeRequest
-            );
-          }
+          console.error(
+            `Pull request #${mergeRequest.iid} - initial create failed with 422 in force mode, trying synthetic fallback.`
+          );
+          const syntheticCommitCreated = await this.applySyntheticCommitFallback(
+            mergeRequest,
+            context.headBranch
+          );
 
           if (syntheticCommitCreated) {
+            this.applyMigrationContextLabels(mergeRequest);
             await utils.sleep(this.delayInMs);
             try {
               const retryResponse = await this.githubApi.pulls.create(props);
+              context.pullRequestNumber = retryResponse.data.number;
+              this.markPullRequestMigrationOutcome(mergeRequest, 'pull_request');
               return Promise.resolve(retryResponse);
             } catch (retryErr) {
-              if (retryErr.status !== 422) throw retryErr;
+              if (retryErr.status !== 422) {
+                this.throwIfUnexpectedApiError(
+                  retryErr,
+                  `retry pull request creation for MR !${mergeRequest.iid}`
+                );
+              }
             }
           }
 
@@ -1839,7 +2164,10 @@ export class GithubHelper {
           );
           // fall through to next section
         } else {
-          throw err;
+          this.throwIfUnexpectedApiError(
+            err,
+            `create pull request for MR !${mergeRequest.iid}`
+          );
         }
       }
     }
@@ -1859,6 +2187,7 @@ export class GithubHelper {
       true,
       true,
     );
+    this.applyMigrationContextLabels(mergeRequest);
 
     if (settings.useIssueImportAPI) {
       let assignees = this.convertAssignees(mergeRequest);
@@ -1888,7 +2217,10 @@ export class GithubHelper {
         comments = await this.processDiscussionsIntoComments(discussions);
       }
 
-      return this.requestImportIssue(props, comments);
+      const issueNumber = await this.requestImportIssue(props, comments);
+      context.issueNumber = issueNumber;
+      this.markPullRequestMigrationOutcome(mergeRequest, 'issue');
+      return issueNumber;
     } else {
       let props = {
         owner: this.githubOwner,
