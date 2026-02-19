@@ -1452,20 +1452,20 @@ export class GithubHelper {
    * Creates the information required for a new review comment.
    * See: https://docs.github.com/en/rest/pulls/comments?apiVersion=2022-11-28#create-a-review-comment-for-a-pull-request
    */
-  static createReviewCommentInformation(position, repoLink: string): object {
+  static createReviewCommentInformation(position, repoLink: string): object | null {
     if (
       !repoLink ||
       !repoLink.startsWith(gitHubLocation) ||
       !position ||
-      !position.head_sha ||
-      !position.line_range
+      !position.head_sha
     ) {
-      throw new Error(`Position is invalid: ${JSON.stringify(position)}`);
+      return null;
     }
 
     let head_sha = position.head_sha;
     let side = '';
     let path = '';
+    let line = null;
 
     if (
       (position.new_line && position.new_path) ||
@@ -1474,36 +1474,45 @@ export class GithubHelper {
       if (!position.old_line || !position.old_path) {
         side = 'RIGHT';
         path = position.new_path;
+        line = position.new_line;
       } else {
         side = 'LEFT';
         path = position.old_path;
+        line = position.old_line;
         // use the start_sha since the head_sha does not contain the line anymore
         // head_sha = position.start_sha;
       }
     }
 
+    if (!path || !line) {
+      return null;
+    }
+
     // figure out new commit
-    const cherry_picked_commit = settings.commitMap[head_sha];
+    const cherry_picked_commit = settings.commitMap && settings.commitMap[head_sha];
     if (cherry_picked_commit) {
       head_sha = cherry_picked_commit;
     }
-
-    const start = position.line_range.start;
-    const end = position.line_range.end;
-    const start_line = start.type === 'new' ? start.new_line : start.old_line;
-    const end_line = end.type === 'new' ? end.new_line : end.old_line;
 
     let data = {
       commit_id: head_sha,
       path: path,
       side: side,
-      line: end_line,
+      line: line,
     };
 
-    // deal with multi-line comments
-    if (start_line != end_line) {
-      data['start_line'] = start_line;
-      data['start_side'] = side;
+    if (position.line_range && position.line_range.start && position.line_range.end) {
+      const start = position.line_range.start;
+      const end = position.line_range.end;
+      const start_line = start.type === 'new' ? start.new_line : start.old_line;
+      const end_line = end.type === 'new' ? end.new_line : end.old_line;
+      data.line = end_line;
+
+      // deal with multi-line comments
+      if (start_line != end_line) {
+        data['start_line'] = start_line;
+        data['start_side'] = side;
+      }
     }
 
     return data;
@@ -1566,10 +1575,16 @@ export class GithubHelper {
           }
 
           if (note.type === 'DiffNote') {
-            reviewComments.push({
-              body: await this.convertIssuesAndComments(note.body, note, true, false),
-              ...GithubHelper.createReviewCommentInformation(note.position, repoLink),
-            });
+            const reviewCommentInfo = GithubHelper.createReviewCommentInformation(
+              note.position,
+              repoLink
+            );
+            if (reviewCommentInfo) {
+              reviewComments.push({
+                body: await this.convertIssuesAndComments(note.body, note, true, false),
+                ...reviewCommentInfo,
+              });
+            }
           } 
           
           // create regular comment either way, in case the review comment cannot be created
